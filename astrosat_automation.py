@@ -35,8 +35,7 @@ QUERY_PARAMS = {
     "orbitnumber": "",
     "fromdate": "",
     "todate": "",
-    "comboselect4": "grs1915+105",  # Target name
-    "gt_srctime": "5"
+    "comboselect4": "grs1915+105"  # Target name
 }
 
 # Instrument Selection (1 = check, 0 = uncheck)
@@ -70,11 +69,24 @@ PROGRESS_FILE = "download_progress.json"
 FAILED_LINKS_FILE = "failed_downloads.json"
 
 # Download Settings
+DOWNLOAD_DIR = "astrosat_downloads"  # Directory for downloaded files
 DOWNLOAD_WAIT_TIME = 5  # Seconds to wait for each download
+MAX_CONCURRENT_DOWNLOADS = 5  # Maximum simultaneous downloads
 
 # ============================================================
 # PROGRESS TRACKING
 # ============================================================
+
+def count_active_downloads(download_dir):
+    """Count files currently downloading (have .crdownload extension)"""
+    if not os.path.exists(download_dir):
+        return 0
+    
+    active = 0
+    for filename in os.listdir(download_dir):
+        if filename.endswith('.crdownload') or filename.endswith('.tmp'):
+            active += 1
+    return active
 
 class ProgressTracker:
     """Track download progress and allow resume"""
@@ -862,14 +874,63 @@ def make_links_with_info(source_info):
             next_page_number = page_number + 1
             getmaindata_call = f"getmaindata('{start_index}', '{next_page_number}', 'instrument', 'asc', 1, 5)"
             
+            # Save current state
+            try:
+                old_first_orbit = driver.find_element(By.XPATH, "(//tr[@id='element_tr'])[1]/td[8]").text
+            except:
+                old_first_orbit = None
+            
             try:
                 driver.execute_script(getmaindata_call)
             except:
                 break
             
-            time.sleep(2)
+            # Wait for page to change (30 sec timeout)
+            page_changed = False
+            for attempt in range(30):
+                time.sleep(1)
+                try:
+                    rows = driver.find_elements(By.XPATH, "//tr[@id='element_tr']")
+                    if len(rows) == 0:
+                        break
+                    
+                    new_first_orbit = driver.find_element(By.XPATH, "(//tr[@id='element_tr'])[1]/td[8]").text
+                    if new_first_orbit != old_first_orbit:
+                        page_changed = True
+                        break
+                except:
+                    continue
+            
+            if not page_changed:
+                break
+            
+            # Re-sort after pagination
+            try:
+                sort_button = driver.find_element(By.XPATH, "//td[@data-content='Orbit Number']//img[@src='../archive/images/up_arrow.png']")
+                sort_button.click()
+            except:
+                pass
+            
+            # Wait for sort (30 sec timeout)
+            initial_first_orbit = None
+            try:
+                initial_first_orbit = driver.find_element(By.XPATH, "(//tr[@id='element_tr'])[1]/td[8]").text
+            except:
+                pass
+            
+            for attempt in range(30):
+                time.sleep(1)
+                try:
+                    current_first_orbit = driver.find_element(By.XPATH, "(//tr[@id='element_tr'])[1]/td[8]").text
+                    if initial_first_orbit and current_first_orbit != initial_first_orbit:
+                        break
+                except:
+                    continue
+            
             page_number += 1
         
+        # Deduplicate before returning
+        all_links = list(set(all_links))
         return all_links
     
     except Exception as e:
@@ -969,6 +1030,10 @@ def make_links(interactive=True):
             if field_name == "comboselect4" and source_info:
                 # Already handled above
                 continue
+            # Skip gt_srctime and lt_srctime if filters will be applied
+            if field_name in ["gt_srctime", "lt_srctime"] and source_info and "filters" in source_info:
+                if source_info["filters"].get("time_on_source_min") or source_info["filters"].get("time_on_source_max"):
+                    continue
             else:
                 try:
                     driver.find_element(By.NAME, field_name).send_keys(value)
@@ -1067,30 +1132,40 @@ def make_links(interactive=True):
             next_page_number = page_number + 1
             getmaindata_call = f"getmaindata('{start_index}', '{next_page_number}', 'instrument', 'asc', 1, 5)"
             
+            # Save current state before pagination
+            try:
+                old_first_orbit = driver.find_element(By.XPATH, "(//tr[@id='element_tr'])[1]/td[8]").text
+            except:
+                old_first_orbit = None
+            
             try:
                 driver.execute_script(getmaindata_call)
             except:
                 print("Last page reached")
                 break
             
-            # Wait for page load
-            initial_orbit = driver.find_element(By.XPATH, "(//tr[@id='element_tr'])[1]/td[8]").text
-            loaded = False
-            for _ in range(30):
+            # Wait for page to change (check every second, 30 sec timeout)
+            page_changed = False
+            for attempt in range(30):
                 time.sleep(1)
                 try:
-                    current_orbit = driver.find_element(By.XPATH, "(//tr[@id='element_tr'])[1]/td[8]").text
-                    if current_orbit != initial_orbit:
-                        loaded = True
+                    rows = driver.find_elements(By.XPATH, "//tr[@id='element_tr']")
+                    if len(rows) == 0:
+                        print("No more results (blank page)")
+                        break
+                    
+                    new_first_orbit = driver.find_element(By.XPATH, "(//tr[@id='element_tr'])[1]/td[8]").text
+                    if new_first_orbit != old_first_orbit:
+                        page_changed = True
                         break
                 except:
-                    continue  # Element stale, try again
+                    continue
             
-            if not loaded:
-                print("Timeout waiting for page")
+            if not page_changed:
                 break
             
-            # Re-sort after pagination
+            # Re-sort by orbit number after pagination
+            print("Sorting...", end=" ")
             for retry in range(3):
                 try:
                     sort_button = driver.find_element(By.XPATH, "//td[@data-content='Orbit Number']//img[@src='../archive/images/up_arrow.png']")
@@ -1101,25 +1176,32 @@ def make_links(interactive=True):
                         raise
                     time.sleep(1)
             
-            # Wait for sort to complete before next iteration
-            time.sleep(2)
-            initial_orbit = driver.find_element(By.XPATH, "(//tr[@id='element_tr'])[1]/td[8]").text
-            for _ in range(10):
+            # Wait for sort to complete (check every second, 30 sec timeout)
+            initial_first_orbit = None
+            try:
+                initial_first_orbit = driver.find_element(By.XPATH, "(//tr[@id='element_tr'])[1]/td[8]").text
+            except:
+                pass
+            
+            sort_completed = False
+            for attempt in range(30):
                 time.sleep(1)
                 try:
-                    current_orbit = driver.find_element(By.XPATH, "(//tr[@id='element_tr'])[1]/td[8]").text
-                    if current_orbit != initial_orbit:
-                        break  # Sort completed
+                    current_first_orbit = driver.find_element(By.XPATH, "(//tr[@id='element_tr'])[1]/td[8]").text
+                    if initial_first_orbit and current_first_orbit != initial_first_orbit:
+                        sort_completed = True
+                        break
                 except:
                     continue
             
             page_number += 1
         
-        # Save all links
+        # Save all links (deduplicated)
+        all_links = list(set(all_links))  # Remove duplicates
         with open(LINKS_FILE, 'w') as f:
             json.dump(all_links, f, indent=2)
         
-        print(f"\n✓ Extracted {len(all_links)} total links")
+        print(f"\n✓ Extracted {len(all_links)} unique links")
         print(f"✓ Saved to: {LINKS_FILE}")
         
         return all_links
@@ -1165,50 +1247,108 @@ def download_links():
         return
     
     # Reuse the debugging Chrome where user logged in
+    # Ensure download directory exists
+    download_dir = os.path.abspath("astrosat_downloads")
+    os.makedirs(download_dir, exist_ok=True)
+    
+    print(f"\n📁 Download directory: {download_dir}")
+    
     options = Options()
     options.add_experimental_option("debuggerAddress", "localhost:9222")
-    driver = webdriver.Chrome(options=options)
+    
+    try:
+        driver = webdriver.Chrome(options=options)
+        # Verify session is valid
+        driver.current_url
+        
+        # Set download directory using Chrome DevTools Protocol
+        driver.execute_cdp_cmd("Page.setDownloadBehavior", {
+            "behavior": "allow",
+            "downloadPath": download_dir
+        })
+        print(f"✓ Download directory configured")
+        
+    except Exception as e:
+        if "invalid session id" in str(e).lower() or "chrome not reachable" in str(e).lower():
+            print("\n✗ Chrome is not running or session lost!")
+            print("  Run option 1 to start Chrome and login.")
+            return
+        else:
+            raise
     
     try:
         # Already logged in via debugging session
         print(f"\n📥 Starting downloads ({stats['remaining']} remaining)...")
         
+        download_count = 0
         for index, link in enumerate(all_links, 1):
             # Skip already completed
             if tracker.is_completed(link):
                 continue
             
+            # Periodic cleanup every 50 downloads to prevent memory issues
+            if download_count > 0 and download_count % 50 == 0:
+                print(f"\n🔄 Periodic cleanup (after {download_count} downloads)...")
+                try:
+                    # Navigate to home to clear any popups/dialogs
+                    driver.get("https://astrobrowse.issdc.gov.in/astro_archive/archive/Home.jsp")
+                    time.sleep(2)
+                except:
+                    pass
+            
             print(f"\n[{index}/{len(all_links)}] Downloading...")
             print(f"  Link: {link}")
             
+            # Wait until we have fewer than MAX_CONCURRENT_DOWNLOADS active
+            while True:
+                active = count_active_downloads(download_dir)
+                if active < MAX_CONCURRENT_DOWNLOADS:
+                    print(f"  Active downloads: {active}/{MAX_CONCURRENT_DOWNLOADS}")
+                    break
+                else:
+                    print(f"  Waiting... ({active}/{MAX_CONCURRENT_DOWNLOADS} active downloads)", end='\r')
+                    time.sleep(2)
+            
             try:
-                # Open in new tab
-                driver.execute_script(f"window.open('{link}', '_blank');")
-                driver.switch_to.window(driver.window_handles[-1])
+                # Navigate directly to download link (no popup needed)
+                driver.get(link)
                 
-                # Wait for download
-                time.sleep(DOWNLOAD_WAIT_TIME)
+                # Wait a bit for download to start
+                time.sleep(2)
                 
-                # Close tab
-                driver.close()
-                driver.switch_to.window(driver.window_handles[0])
+                # Go back to main page
+                driver.get("https://astrobrowse.issdc.gov.in/astro_archive/archive/Home.jsp")
                 
                 # Mark as completed
                 tracker.mark_completed(link)
+                download_count += 1
                 
                 # Show progress
                 stats = tracker.get_stats()
-                print(f"  ✓ Done! Progress: {stats['completed']}/{stats['total']} ({stats['progress_pct']:.1f}%)")
+                print(f"  ✓ Triggered! Progress: {stats['completed']}/{stats['total']} ({stats['progress_pct']:.1f}%)")
                 
             except Exception as e:
+                error_msg = str(e)
+                
+                # Check for session errors
+                if "invalid session id" in error_msg.lower():
+                    print(f"\n✗ Chrome session lost (browser closed or crashed)")
+                    print(f"  Progress saved. Run download again to resume.")
+                    break
+                
                 print(f"  ✗ Failed: {e}")
                 tracker.mark_failed(link, str(e))
-                
-                # Close any open tabs
-                while len(driver.window_handles) > 1:
-                    driver.switch_to.window(driver.window_handles[-1])
-                    driver.close()
-                driver.switch_to.window(driver.window_handles[0])
+        
+        # Wait for all remaining downloads to complete
+        print(f"\n⏳ Waiting for all downloads to complete...")
+        while True:
+            active = count_active_downloads(download_dir)
+            if active == 0:
+                break
+            print(f"  {active} downloads still in progress...", end='\r')
+            time.sleep(3)
+        
+        print("\n✓ All downloads completed!")
         
         # Final summary
         stats = tracker.get_stats()
